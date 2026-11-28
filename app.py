@@ -1001,6 +1001,79 @@ def damage_table_html(df):
     return f'<div class="xl-wrap dmg"><table class="xl dmg"><thead><tr>{th}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
 
 
+def save_summary_rows(summary_df, tab_name="PO_PR_Daily"):
+    """Store the PO vs PR summary in the Google Sheet (one row per date + PO, updated if saved again)."""
+    try:
+        webhook_url = st.secrets.get("google", {}).get("webhook_url", "")
+        if not webhook_url:
+            st.error("Add `webhook_url` under `[google]` in Streamlit Secrets.", icon=":material/error:")
+            return
+        rows = summary_df[summary_df["Vendor Name"] != "Total"].copy()
+        rows = rows.astype(object).where(pd.notna(rows), "")
+        payload = {"type": "po_pr", "sheet_name": tab_name, "rows": rows.to_dict(orient="records")}
+        with st.spinner(f"Saving to '{tab_name}'..."):
+            res = requests.post(webhook_url, data=json.dumps(payload, default=str),
+                                headers={"Content-Type": "text/plain;charset=utf-8"}, timeout=30)
+        try:
+            result_json = res.json()
+        except Exception:
+            st.error("Webhook returned HTML instead of JSON. Redeploy the Apps Script (New version).",
+                     icon=":material/error:")
+            return
+        if result_json.get("status") == "success" and "updated" in result_json:
+            st.success(f"Saved to '{tab_name}': {result_json.get('appended', 0)} new PO row(s), "
+                       f"{result_json.get('updated', 0)} updated.", icon=":material/check_circle:")
+        elif result_json.get("status") == "success":
+            st.warning("The Apps Script is still the old version. Paste the new Code.gs and deploy a New version.",
+                       icon=":material/warning:")
+        else:
+            st.error(f"Apps Script error: {result_json.get('message')}", icon=":material/error:")
+    except Exception as e:
+        st.error(f"Sync error: {e}", icon=":material/error:")
+
+
+def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor, report_date, window_from, window_to):
+    """Create / rebuild a Google Sheet tab named by date with the whole Overview page."""
+    try:
+        webhook_url = st.secrets.get("google", {}).get("webhook_url", "")
+        if not webhook_url:
+            st.error("Add `webhook_url` under `[google]` in Streamlit Secrets.", icon=":material/error:")
+            return
+        clean = lambda d: d.astype(object).where(pd.notna(d), "").to_dict(orient="records")
+        payload = {
+            "type": "daily_report",
+            "report_date": report_date,
+            "window_from": window_from,
+            "window_to": window_to,
+            "kpis": kpis,
+            "summary_columns": list(display_df.columns),
+            "summary": clean(display_df),
+            "damage": clean(damage_df),
+            "top_pending": top_pending,
+            "damage_by_vendor": damage_by_vendor,
+        }
+        with st.spinner(f"Building the {report_date} tab in Google Sheets..."):
+            res = requests.post(webhook_url, data=json.dumps(payload, default=str),
+                                headers={"Content-Type": "text/plain;charset=utf-8"}, timeout=60)
+        try:
+            result_json = res.json()
+        except Exception:
+            st.error("Webhook returned HTML instead of JSON. Redeploy the Apps Script (New version).",
+                     icon=":material/error:")
+            return
+        if result_json.get("status") == "success" and result_json.get("sheet"):
+            st.success(f"Saved the report to tab '{result_json['sheet']}' "
+                       f"({result_json.get('summary_rows', 0)} PO rows, {result_json.get('damage_rows', 0)} damage rows).",
+                       icon=":material/check_circle:")
+        elif result_json.get("status") == "success":
+            st.warning("The Apps Script is still the old version. Paste the new Code.gs and deploy a New version.",
+                       icon=":material/warning:")
+        else:
+            st.error(f"Apps Script error: {result_json.get('message')}", icon=":material/error:")
+    except Exception as e:
+        st.error(f"Sync error: {e}", icon=":material/error:")
+
+
 def top_pending_df(n=10):
     return (recon_df[recon_df["Pending Qty"] > 0].sort_values("Pending Qty", ascending=False).head(n)
             .assign(PO=lambda d: d["PO No"].astype(str) + " · " + d["Vendor Name"].astype(str).str.slice(0, 24)))
@@ -1008,6 +1081,19 @@ def top_pending_df(n=10):
 
 # ---------------- Overview ----------------
 if page == "Overview":
+    rep_day = (anchor_time if anchor_time is not None and pd.notna(anchor_time) else pd.Timestamp.now())
+    rep_name = rep_day.strftime("%d/%m/%Y")
+    with st.container(border=True, key="card_report"):
+        rl, rr = st.columns([3, 1.2], vertical_alignment="center")
+        with rl:
+            st.markdown(f'<div class="sec-title">Daily report</div>'
+                        f'<div class="sec-sub" style="margin-bottom:0">Saves everything on this page, from the KPIs down to '
+                        f'damage by vendor, into a Google Sheet tab named <b>{rep_name}</b>. '
+                        f'Saving again the same day rebuilds that tab.</div>', unsafe_allow_html=True)
+        with rr:
+            save_report = st.button(f":material/post_add: Save {rep_name} report", type="primary",
+                                    width="stretch", key="save_daily_report")
+        report_msg = st.container()
     fr_bar = max(0.0, min(100.0, float(total_fr_val)))
     st.markdown(f"""
     <div class="bento">
@@ -1100,6 +1186,24 @@ if page == "Overview":
                 bv = (df_damage_display.assign(Units=dmg_qty_num).groupby("vendor name", as_index=False)["Units"].sum()
                       .sort_values("Units", ascending=False).head(5).rename(columns={"vendor name": "Vendor"}))
                 st.altair_chart(hbar(bv, "Vendor", "Units", "#DC2626"), width="stretch")
+
+    if save_report:
+        tp5 = top_pending_df(5)
+        bv10 = (df_damage_display.assign(Units=dmg_qty_num).groupby("vendor name", as_index=False)["Units"].sum()
+                .sort_values("Units", ascending=False).head(10)) if not df_damage_display.empty else pd.DataFrame()
+        win_from = (anchor_time - pd.Timedelta(hours=active_window)).strftime("%d %b %H:%M") \
+            if anchor_time is not None and pd.notna(anchor_time) else ""
+        win_to = anchor_time.strftime("%d %b %H:%M") if anchor_time is not None and pd.notna(anchor_time) else ""
+        with report_msg:
+            save_daily_report(
+                display_df,
+                {"fill_rate": round(float(total_fr_val), 1), "pos": int(total_pos_cnt), "po_qty": int(total_po),
+                 "today_pr": int(total_pr), "prmtd": int(total_prmtd), "pending": int(total_pending),
+                 "damage_items": int(dmg_records), "damage_units": int(dmg_units)},
+                df_damage_display,
+                [[str(r["PO No"]), str(r["Vendor Name"]), int(r["Pending Qty"])] for _, r in tp5.iterrows()],
+                [[str(r["vendor name"]), int(r["Units"])] for _, r in bv10.iterrows()],
+                rep_name, win_from, win_to)
 
 # ---------------- Reconciliation ----------------
 elif page == "Reconciliation":
