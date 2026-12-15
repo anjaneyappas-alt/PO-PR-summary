@@ -132,14 +132,19 @@ div[data-testid="stTextInput"] div[data-baseweb="input"] { border-radius: 12px !
 .meter-track { height: 10px; border-radius: 999px; background: #E2E8F0; overflow: hidden; margin-top: 18px; }
 .meter-fill  { height: 100%; border-radius: 999px; background: var(--blue); }
 .meter-legend { display: flex; justify-content: space-between; font-size: 12px; color: var(--faint); margin-top: 8px; font-family: "Fira Code", monospace; }
-.cat-grid { display: grid; gap: 14px; margin-bottom: 22px; grid-template-columns: repeat(3, 1fr); }
+[class*="st-key-catbox_"] { position: relative; margin-bottom: 22px; }
+[class*="st-key-catbox_"] [data-testid="stElementContainer"]:has(button) { position: absolute; inset: 0; z-index: 3; width: 100% !important; max-width: 100% !important; }
+[class*="st-key-catbox_"] .stButton, [class*="st-key-catbox_"] .stButton > button { width: 100% !important; height: 100% !important; }
+[class*="st-key-catbox_"] .stButton > button { opacity: 0; cursor: pointer; border-radius: var(--radius) !important; }
+[class*="st-key-catbox_"] .card { transition: border-color 150ms ease, box-shadow 150ms ease; }
+[class*="st-key-catbox_"]:hover .card { border-color: var(--blue); box-shadow: 0 4px 14px rgba(29, 78, 216, 0.10); }
+.cat-hint { font-size: 13px; font-weight: 600; color: var(--blue); margin-top: 10px; }
 .card.cat-ply .k-icon { background: var(--blue-soft); color: var(--blue); }
 .card.cat-bag .k-icon { background: var(--amber-soft); color: var(--amber); }
 .card.cat-bin .k-icon { background: var(--green-soft); color: var(--green); }
 .cat-bar { height: 6px; border-radius: 999px; background: #E2E8F0; overflow: hidden; margin-top: 12px; }
 .cat-bar > div { height: 100%; border-radius: 999px; }
-.cat-note { font-size: 12px; color: var(--faint); margin: -14px 0 22px 4px; }
-@media (max-width: 700px) { .cat-grid { grid-template-columns: 1fr; } }
+.cat-note { font-size: 12px; color: var(--faint); margin: -10px 0 22px 4px; }
 @media (max-width: 1100px) { .bento { grid-template-columns: repeat(2, 1fr); } .card.hero-kpi { grid-row: auto; grid-column: span 2; } }
 @media (max-width: 560px)  { .bento { grid-template-columns: 1fr; } .card.hero-kpi { grid-column: auto; } .page-h1 { font-size: 30px; } }
 
@@ -252,6 +257,12 @@ def classify_item_category(item_name, category_name=""):
         return "Bag"
     return "Bin items"
 
+def safe_qty(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
 def classify_pr_source(attachment_names, notes="", receive_number="", bill_number=""):
     combined_meta = f"{notes} {receive_number} {bill_number}".lower()
     if attachment_names:
@@ -347,6 +358,25 @@ def fetch_single_pr_details(pr_id, headers, domain, org_id):
     except Exception:
         pass
     return None
+
+def load_pr_details(pr_ids):
+    """PR details by id. Cached in session_state (cleared on Refresh), so reruns don't hit Zoho again."""
+    cache = st.session_state.setdefault("pr_detail_cache", {})
+    missing = [pid for pid in pr_ids if pid not in cache]
+    if missing:
+        access_token = get_zoho_access_token()
+        org_id = st.secrets["zoho"]["organization_id"]
+        domain = st.secrets["zoho"].get("domain", "zoho.in")
+        headers = {"Authorization": f"Zoho-oauthtoken {access_token}"}
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            fut_to_pid = {executor.submit(fetch_single_pr_details, pid, headers, domain, org_id): pid
+                          for pid in missing}
+            for future in as_completed(fut_to_pid):
+                detail = future.result()
+                if detail:                      # failures are not cached, so they retry next time
+                    cache[fut_to_pid[future]] = detail
+    return cache
+
 
 def fetch_zoho_data_live():
     access_token = get_zoho_access_token()
@@ -559,42 +589,45 @@ if df_po_raw is not None and df_pr_raw is not None:
             detailed_damage_items = []
             category_qty = {c: 0.0 for c in CATEGORY_ORDER}
             category_ok = False
+            cat_today_lines, cat_prior_lines, cat_po_lines, cat_prior_ids = [], [], [], []
 
             if not df_today.empty:
                 if data_source == "Live Zoho API Sync":
                     pr_id_col = find_first_existing_col(df_today, ['purchasereceive_id', 'Receive ID'])
                     unique_today_pr_ids = df_today[pr_id_col].dropna().unique().tolist() if pr_id_col else []
 
-                    # PR details are cached per PR id, so reruns (search, page switch) don't hit Zoho again.
-                    pr_detail_cache = st.session_state.setdefault("pr_detail_cache", {})
-                    missing_ids = [pid for pid in unique_today_pr_ids if pid not in pr_detail_cache]
-                    if missing_ids:
-                        access_token = get_zoho_access_token()
-                        org_id = st.secrets["zoho"]["organization_id"]
-                        domain = st.secrets["zoho"].get("domain", "zoho.in")
-                        headers = {"Authorization": f"Zoho-oauthtoken {access_token}"}
-                        with ThreadPoolExecutor(max_workers=10) as executor:
-                            fut_to_pid = {
-                                executor.submit(fetch_single_pr_details, pid, headers, domain, org_id): pid
-                                for pid in missing_ids
-                            }
-                            for future in as_completed(fut_to_pid):
-                                detail = future.result()
-                                if detail:                      # failures are not cached, so they retry next run
-                                    pr_detail_cache[fut_to_pid[future]] = detail
+                    pr_detail_cache = load_pr_details(unique_today_pr_ids)
+
+                    # PO lines (ordered qty by category) come with the PO details already loaded
+                    if 'line_items' in df_po_clean.columns:
+                        for _, _p in df_po_clean.iterrows():
+                            for _li in (_p.get('line_items') if isinstance(_p.get('line_items'), list) else []):
+                                cat_po_lines.append({"PO No": str(_p[po_num_col]),
+                                                     "Category": classify_item_category(_li.get("name", _li.get("item_name", "")), _li.get("category_name", "")),
+                                                     "Qty": safe_qty(_li.get("quantity"))})
+
+                    # earlier PRs (PRMTD): only ids are kept, details are loaded when a category is opened
+                    _prior_id_col = find_first_existing_col(df_prior, ['purchasereceive_id', 'Receive ID'])
+                    if _prior_id_col and not df_prior.empty:
+                        cat_prior_ids = [{"pr_id": a, "PO No": str(b)} for a, b in zip(df_prior[_prior_id_col], df_prior[po_ref_in_pr])]
+
+                    pr_po_map = dict(zip(df_today[pr_id_col], df_today[po_ref_in_pr])) if pr_id_col else {}
+                    pr_dt_map = dict(zip(df_today[pr_id_col], df_today['DT'])) if pr_id_col else {}
 
                     category_ok = bool(unique_today_pr_ids)
                     for _pid in unique_today_pr_ids:
                         pr_detail = pr_detail_cache.get(_pid)
                         if pr_detail:
+                            _po_key = str(pr_po_map.get(_pid, pr_detail.get("purchaseorder_number", "")))
+                            _pr_key = pr_detail.get("purchasereceive_number") or pr_detail.get("receive_number") or ""
                             for _li in pr_detail.get("line_items", []) or []:
-                                try:
-                                    _q = float(_li.get("quantity", _li.get("quantity_received", 0)) or 0)
-                                except (TypeError, ValueError):
-                                    _q = 0.0
+                                _q = safe_qty(_li.get("quantity", _li.get("quantity_received", 0)))
                                 _cat = classify_item_category(_li.get("name", _li.get("item_name", "")),
                                                               _li.get("category_name", ""))
                                 category_qty[_cat] += _q
+                                cat_today_lines.append({"PO No": _po_key, "PR No": _pr_key, "Date": pr_dt_map.get(_pid),
+                                                        "Vendor": pr_detail.get("vendor_name", ""),
+                                                        "Category": _cat, "Qty": _q})
 
                             pr_raw_number = pr_detail.get("purchasereceive_number") or pr_detail.get("receive_number") or ""
                             notes_text = str(pr_detail.get("notes", "") or "")
@@ -655,7 +688,21 @@ if df_po_raw is not None and df_pr_raw is not None:
                         cat_cat_col = find_first_existing_col(df_today, ['Category Name', 'category_name', 'Category'])
                         for _, _r in df_today.iterrows():
                             _cat = classify_item_category(_r.get(cat_item_col, ""), _r.get(cat_cat_col, "") if cat_cat_col else "")
-                            category_qty[_cat] += float(_r.get("Clean_PR_Qty", 0) or 0)
+                            category_qty[_cat] += safe_qty(_r.get("Clean_PR_Qty", 0))
+                            cat_today_lines.append({"PO No": str(_r.get(po_ref_in_pr, "")), "PR No": _r.get(pr_no_col, ""),
+                                                    "Date": _r.get("DT"), "Vendor": _r.get(vendor_col_pr, "") if vendor_col_pr else "",
+                                                    "Category": _cat, "Qty": safe_qty(_r.get("Clean_PR_Qty", 0))})
+                        for _, _r in df_prior.iterrows():
+                            cat_prior_lines.append({"PO No": str(_r.get(po_ref_in_pr, "")),
+                                                    "Category": classify_item_category(_r.get(cat_item_col, ""), _r.get(cat_cat_col, "") if cat_cat_col else ""),
+                                                    "Qty": safe_qty(_r.get("Clean_PR_Qty", 0))})
+                        _po_item_col = find_first_existing_col(df_po_clean, ['Item Name', 'item_name', 'Item', 'name'])
+                        if _po_item_col:
+                            _po_cat_col = find_first_existing_col(df_po_clean, ['Category Name', 'category_name', 'Category'])
+                            for _, _r in df_po_clean.iterrows():
+                                cat_po_lines.append({"PO No": str(_r.get(po_num_col, "")),
+                                                     "Category": classify_item_category(_r.get(_po_item_col, ""), _r.get(_po_cat_col, "") if _po_cat_col else ""),
+                                                     "Qty": safe_qty(_r.get("Clean_PO_Qty", 0))})
 
                     mask_pr = df_today[pr_no_col].astype(str).str.contains("damage|expiry|expired|short", case=False, na=False) if pr_no_col in df_today.columns else pd.Series(False, index=df_today.index)
                     mask_n = df_today[notes_col].astype(str).str.contains("damage|damaged|expiry|expired|short|shortage", case=False, na=False) if (notes_col and notes_col in df_today.columns) else pd.Series(False, index=df_today.index)
@@ -700,6 +747,13 @@ if df_po_raw is not None and df_pr_raw is not None:
             st.session_state["raw_damage"] = pd.DataFrame(detailed_damage_items)
             st.session_state["category_qty"] = ({k: int(round(v)) for k, v in category_qty.items()}
                                                 if category_ok else None)
+            st.session_state["cat_data"] = {
+                "mode": "live" if data_source == "Live Zoho API Sync" else "upload",
+                "today": pd.DataFrame(cat_today_lines, columns=["PO No", "PR No", "Date", "Vendor", "Category", "Qty"]),
+                "prior": pd.DataFrame(cat_prior_lines, columns=["PO No", "Category", "Qty"]),
+                "po": pd.DataFrame(cat_po_lines, columns=["PO No", "Category", "Qty"]),
+                "prior_ids": pd.DataFrame(cat_prior_ids, columns=["pr_id", "PO No"]),
+            }
 
     except Exception as e:
         st.error(f"Error processing data: {e}", icon=":material/error:")
@@ -1140,6 +1194,105 @@ def top_pending_df(n=10):
             .assign(PO=lambda d: d["PO No"].astype(str) + " · " + d["Vendor Name"].astype(str).str.slice(0, 24)))
 
 
+def category_summary_df(cat):
+    """PO vs PR summary for one category (same columns as the main table).
+    Returns (df, note) - df is None when nothing was received in that category."""
+    data = st.session_state.get("cat_data")
+    if not data:
+        return None, ""
+    today = data["today"]
+    today = today[today["Category"] == cat]
+    if today.empty:
+        return None, ""
+    pos = set(today["PO No"])
+    notes = []
+
+    # earlier receipts (PRMTD) for this category
+    if data["mode"] == "live":
+        ids = data["prior_ids"]
+        ids = ids[ids["PO No"].isin(pos)]
+        with st.spinner(f"Loading earlier PRs for {len(pos)} PO(s)..."):
+            cache = load_pr_details(ids["pr_id"].drop_duplicates().tolist())
+        rows = []
+        failed = 0
+        for pid, po in zip(ids["pr_id"], ids["PO No"]):
+            det = cache.get(pid)
+            if not det:
+                failed += 1
+                continue
+            for li in det.get("line_items", []) or []:
+                if classify_item_category(li.get("name", li.get("item_name", "")), li.get("category_name", "")) == cat:
+                    rows.append({"PO No": po, "Qty": safe_qty(li.get("quantity", li.get("quantity_received", 0)))})
+        prior_q = pd.DataFrame(rows, columns=["PO No", "Qty"]).groupby("PO No")["Qty"].sum()
+        if failed:
+            notes.append(f"{failed} earlier PR(s) could not be loaded, so PRMTD may be low. Close and reopen to retry.")
+    else:
+        pr = data["prior"]
+        prior_q = pr[pr["Category"] == cat].groupby("PO No")["Qty"].sum()
+
+    # ordered qty for this category
+    po_lines = data["po"]
+    if po_lines.empty:
+        fallback = recon_df.assign(k=recon_df["PO No"].astype(str)).drop_duplicates("k").set_index("k")["PO Qty"]
+        po_q = fallback
+        notes.append("PO item lines are not available, so PO Qty shows the whole PO, not just this category.")
+    else:
+        po_q = po_lines[po_lines["Category"] == cat].groupby("PO No")["Qty"].sum()
+
+    g = today.groupby("PO No").agg(
+        Date=("Date", "max"),
+        PR_No=("PR No", lambda x: " & ".join(sorted(set(str(v) for v in x.dropna() if str(v))))),
+        Vendor=("Vendor", "first"),
+        Today=("Qty", "sum")).reset_index()
+    g["PO Qty"] = g["PO No"].map(po_q).fillna(0)
+    g["PRMTD"] = g["PO No"].map(prior_q).fillna(0)
+    g = g.sort_values("Date", ascending=True, na_position="last").reset_index(drop=True)
+
+    out = pd.DataFrame({
+        "Sl.no": range(1, len(g) + 1),
+        "Date": pd.to_datetime(g["Date"], errors="coerce").dt.strftime("%d-%m-%y").fillna(""),
+        "PO No": g["PO No"],
+        "PR No": g["PR_No"],
+        "Vendor Name": g["Vendor"].fillna(""),
+        "PO Qty": g["PO Qty"].round().astype(int),
+        "Today PR Qty": g["Today"].round().astype(int),
+        "PRMTD": g["PRMTD"].round().astype(int),
+    })
+    out["Pending Qty"] = (out["PO Qty"] - out["Today PR Qty"] - out["PRMTD"]).clip(lower=0).astype(int)
+    fr = np.where(out["PO Qty"] > 0, (out["Today PR Qty"] + out["PRMTD"]) / out["PO Qty"].where(out["PO Qty"] > 0, 1) * 100, 0)
+    out["PO FR %"] = np.round(fr).astype(int).astype(str) + "%"
+
+    t_po, t_pr, t_prmtd, t_pend = (int(out[c].sum()) for c in ["PO Qty", "Today PR Qty", "PRMTD", "Pending Qty"])
+    t_fr = ((t_pr + t_prmtd) / t_po * 100) if t_po > 0 else 0
+    total = pd.DataFrame([{"Sl.no": "", "Date": "", "PO No": "", "PR No": "", "Vendor Name": "Total",
+                           "PO Qty": t_po, "Today PR Qty": t_pr, "PRMTD": t_prmtd, "Pending Qty": t_pend,
+                           "PO FR %": f"{int(round(t_fr))}%"}])
+    return pd.concat([out, total], ignore_index=True), " ".join(notes)
+
+
+def show_category_dialog(cat):
+    @st.dialog(f"{cat} · PO vs PR summary", width="large")
+    def _dlg():
+        summ, note = category_summary_df(cat)
+        if summ is None:
+            st.markdown(f'<div class="empty"><div class="t">No {cat} items received</div>'
+                        f'Nothing in this category was received in the last {active_window} hours.</div>',
+                        unsafe_allow_html=True)
+            return
+        n_po = len(summ) - 1
+        pend_po = int((summ.iloc[:-1]["Pending Qty"] > 0).sum())
+        st.markdown(f'<div class="sec-sub">{n_po} PO(s) with {cat} received in the last {active_window} hours · '
+                    f'{pend_po} still have {cat} quantity pending</div>', unsafe_allow_html=True)
+        st.markdown(summary_table_html(summ), unsafe_allow_html=True)
+        if note:
+            st.caption(note)
+        st.download_button(":material/download: Download (.xlsx)", data=generate_excel_file(summ),
+                           file_name=f"PO_PR_Summary_{cat.replace(' ', '_')}_{active_window}h.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           on_click="ignore", key=f"dl_cat_{cat}")
+    _dlg()
+
+
 # ---------------- Overview ----------------
 if page == "Overview":
     rep_day = (anchor_time if anchor_time is not None and pd.notna(anchor_time) else pd.Timestamp.now())
@@ -1192,18 +1345,25 @@ if page == "Overview":
             "Bag":       ("cat-bag", "bag",     "Bags",               "#B45309"),
             "Bin items": ("cat-bin", "archive", "All other items",    "#15803D"),
         }
-        cat_cards = []
-        for name in CATEGORY_ORDER:
+        cat_cols = st.columns(3)
+        open_cat = None
+        for col, name in zip(cat_cols, CATEGORY_ORDER):
             css, ic, desc, colour = CAT_META[name]
             q = cat_qty.get(name, 0)
             share = (q / cat_total * 100) if cat_total > 0 else 0
-            cat_cards.append(
-                f'<div class="card {css}"><div class="k-top"><span class="k-label">{name}</span>'
-                f'<span class="k-icon">{icon(ic)}</span></div>'
-                f'<div class="k-value">{q:,}</div>'
-                f'<div class="k-sub">{desc} · {share:.0f}% of today\'s PR</div>'
-                f'<div class="cat-bar"><div style="width:{share:.1f}%;background:{colour}"></div></div></div>')
-        st.markdown(f'<div class="cat-grid">{"".join(cat_cards)}</div>', unsafe_allow_html=True)
+            with col:
+                with st.container(key=f"catbox_{css}"):
+                    st.markdown(
+                        f'<div class="card {css}"><div class="k-top"><span class="k-label">{name}</span>'
+                        f'<span class="k-icon">{icon(ic)}</span></div>'
+                        f'<div class="k-value">{q:,}</div>'
+                        f'<div class="k-sub">{desc} · {share:.0f}% of today\'s PR</div>'
+                        f'<div class="cat-bar"><div style="width:{share:.1f}%;background:{colour}"></div></div>'
+                        f'<div class="cat-hint">View PO summary &rarr;</div></div>', unsafe_allow_html=True)
+                    if st.button(f"Open {name} PO vs PR summary", key=f"catbtn_{css}"):
+                        open_cat = name
+        if open_cat:
+            show_category_dialog(open_cat)
         if cat_total != total_pr:
             st.markdown(f'<div class="cat-note">Item lines add up to {cat_total:,} against {total_pr:,} Today PR qty '
                         f'(some PRs may have no line items or failed to load).</div>', unsafe_allow_html=True)
