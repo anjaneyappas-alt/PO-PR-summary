@@ -1147,7 +1147,8 @@ def save_summary_rows(summary_df, tab_name="PO_PR_Daily"):
         st.error(f"Sync error: {e}", icon=":material/error:")
 
 
-def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor, report_date, window_from, window_to):
+def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor, report_date, window_from, window_to,
+                      categories=None):
     """Create / rebuild a Google Sheet tab named by date with the whole Overview page."""
     try:
         webhook_url = st.secrets.get("google", {}).get("webhook_url", "")
@@ -1166,6 +1167,7 @@ def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor
             "damage": clean(damage_df),
             "top_pending": top_pending,
             "damage_by_vendor": damage_by_vendor,
+            "categories": categories or {},      # {"Ply": qty, "Bag": qty, "Bin items": qty}
         }
         with st.spinner(f"Building the {report_date} tab in Google Sheets..."):
             res = requests.post(webhook_url, data=json.dumps(payload, default=str),
@@ -1452,7 +1454,8 @@ if page == "Overview":
                 df_damage_display,
                 [[str(r["PO No"]), str(r["Vendor Name"]), int(r["Pending Qty"])] for _, r in tp5.iterrows()],
                 [[str(r["vendor name"]), int(r["Units"])] for _, r in bv10.iterrows()],
-                rep_name, win_from, win_to)
+                rep_name, win_from, win_to,
+                categories=st.session_state.get("category_qty"))
 
 # ---------------- Reconciliation ----------------
 elif page == "Reconciliation":
