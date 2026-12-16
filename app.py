@@ -1149,7 +1149,7 @@ def save_summary_rows(summary_df, tab_name="PO_PR_Daily"):
 
 def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor, report_date, window_from, window_to,
                       categories=None):
-    """Create / rebuild a Google Sheet tab named by date with the whole Overview page."""
+    """Add / update this day's row in Daily_PR_Log; the Weekly Summary tab follows from it."""
     try:
         webhook_url = st.secrets.get("google", {}).get("webhook_url", "")
         if not webhook_url:
@@ -1162,14 +1162,9 @@ def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor
             "window_from": window_from,
             "window_to": window_to,
             "kpis": kpis,
-            "summary_columns": list(display_df.columns),
-            "summary": clean(display_df),
-            "damage": clean(damage_df),
-            "top_pending": top_pending,
-            "damage_by_vendor": damage_by_vendor,
             "categories": categories or {},      # {"Ply": qty, "Bag": qty, "Bin items": qty}
         }
-        with st.spinner(f"Building the {report_date} tab in Google Sheets..."):
+        with st.spinner(f"Saving {report_date} to Google Sheets..."):
             res = requests.post(webhook_url, data=json.dumps(payload, default=str),
                                 headers={"Content-Type": "text/plain;charset=utf-8"}, timeout=60)
         try:
@@ -1179,8 +1174,8 @@ def save_daily_report(display_df, kpis, damage_df, top_pending, damage_by_vendor
                      icon=":material/error:")
             return
         if result_json.get("status") == "success" and result_json.get("sheet"):
-            st.success(f"Saved the report to tab '{result_json['sheet']}' "
-                       f"({result_json.get('summary_rows', 0)} PO rows, {result_json.get('damage_rows', 0)} damage rows).",
+            st.success(f"{'Updated' if result_json.get('updated') else 'Added'} {report_date} in '{result_json['sheet']}' "
+                       f"({result_json.get('days', 0)} days logged, {result_json.get('weeks', 0)} weeks in the Weekly Summary).",
                        icon=":material/check_circle:")
         elif result_json.get("status") == "success":
             st.warning("The Apps Script is still the old version. Paste the new Code.gs and deploy a New version.",
@@ -1303,9 +1298,9 @@ if page == "Overview":
         rl, rr = st.columns([3, 1.2], vertical_alignment="center")
         with rl:
             st.markdown(f'<div class="sec-title">Daily report</div>'
-                        f'<div class="sec-sub" style="margin-bottom:0">Saves everything on this page, from the KPIs down to '
-                        f'damage by vendor, into a Google Sheet tab named <b>{rep_name}</b>. '
-                        f'Saving again the same day rebuilds that tab.</div>', unsafe_allow_html=True)
+                        f'<div class="sec-sub" style="margin-bottom:0">Adds <b>{rep_name}</b> as one row in the Google Sheet '
+                        f'<b>Daily_PR_Log</b> (KPIs, damage and Ply / Bag / Bin items) and refreshes the '
+                        f'<b>Weekly Summary</b>. Saving again the same day updates that row.</div>', unsafe_allow_html=True)
         with rr:
             save_report = st.button(f":material/post_add: Save {rep_name} report", type="primary",
                                     width="stretch", key="save_daily_report")
